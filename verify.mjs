@@ -20,6 +20,7 @@ function createElement(initial = {}) {
     selectionEnd: 0,
     focused: false,
     selected: false,
+    disabled: false,
     addEventListener(type, listener) {
       listeners.set(type, listener);
     },
@@ -52,11 +53,15 @@ const ids = [
   "source-count",
   "encode",
   "decode",
+  "paste",
   "copy",
   "clear"
 ];
 const elements = Object.fromEntries(ids.map((id) => [id, createElement()]));
 let copiedText = null;
+let clipboardText = "";
+let clipboardReadError = null;
+let clipboardReadCount = 0;
 let fallbackCopyAllowed = true;
 
 const context = vm.createContext({
@@ -70,6 +75,11 @@ const context = vm.createContext({
   atob: (base64) => Buffer.from(base64, "base64").toString("latin1"),
   navigator: {
     clipboard: {
+      async readText() {
+        clipboardReadCount += 1;
+        if (clipboardReadError) throw clipboardReadError;
+        return clipboardText;
+      },
       async writeText(text) {
         copiedText = text;
       }
@@ -90,11 +100,14 @@ context.window = context;
 context.globalThis = context;
 
 vm.runInContext(scripts[0], context, { filename: "index.html#base64-core" });
-const { encodeText, decodeText } = context.Base64Tool;
+const { encodeText, decodeText, classifyForAutoConvert } = context.Base64Tool;
 
 const coreCases = [
   ["known ASCII encoding", () => assert.equal(encodeText("Hello"), "SGVsbG8=")],
   ["known ASCII decoding", () => assert.equal(decodeText("SGVsbG8="), "Hello")],
+  ["ordinary text classification", () => assert.equal(classifyForAutoConvert("Hello"), "encode")],
+  ["canonical UTF-8 Base64 classification", () => assert.equal(classifyForAutoConvert("SGVsbG8="), "decode")],
+  ["invalid UTF-8 Base64 classification", () => assert.equal(classifyForAutoConvert("/w=="), "encode")],
   ["Unicode round-trip", () => {
     const text = "مرحباً بالعالم 👋🏽";
     assert.equal(decodeText(encodeText(text)), text);
@@ -128,6 +141,109 @@ await elements.source.dispatch("input");
 await elements.decode.dispatch("click");
 assert.equal(elements.result.value, "Hello", "Decode button should populate the result");
 
+clipboardText = "Hello";
+elements.source.value = "old source";
+elements.result.value = "old result";
+await elements.paste.dispatch("click");
+assert.equal(elements.source.value, "Hello", "Paste should replace the source");
+assert.equal(elements.result.value, "SGVsbG8=", "Ordinary pasted text should be encoded");
+assert.equal(elements.message.textContent, "Encoded pasted text", "Paste encode should announce its choice");
+assert.equal(elements["source-count"].textContent, "5 characters", "Paste should update the source count");
+assert.equal(elements.paste.disabled, false, "Paste should be re-enabled after reading");
+
+clipboardText = "SGVsbG8=";
+await elements.paste.dispatch("click");
+assert.equal(elements.source.value, "SGVsbG8=", "A second paste should replace, not append");
+assert.equal(elements.result.value, "Hello", "Canonical UTF-8 Base64 should be decoded");
+assert.equal(elements.message.textContent, "Decoded pasted Base64", "Paste decode should announce its choice");
+
+await elements.encode.dispatch("click");
+assert.equal(elements.result.value, "U0dWc2JHOD0=", "Manual conversion should override the automatic choice");
+assert.equal(elements.message.textContent, "Encoded locally.", "Manual override should retain parent feedback");
+
+const preservedSource = elements.source.value;
+const preservedResult = elements.result.value;
+clipboardReadError = new Error("denied");
+await elements.paste.dispatch("click");
+assert.equal(elements.source.value, preservedSource, "Denied clipboard read should preserve the source");
+assert.equal(elements.result.value, preservedResult, "Denied clipboard read should preserve the result");
+assert.match(elements.message.textContent, /Paste manually/, "Denied clipboard read should give manual-paste guidance");
+assert.equal(elements.message.dataset.kind, "error", "Denied clipboard read should announce an error");
+clipboardReadError = null;
+
+clipboardText = " \n\t";
+await elements.paste.dispatch("click");
+assert.equal(elements.source.value, preservedSource, "Empty clipboard should preserve the source");
+assert.equal(elements.result.value, preservedResult, "Empty clipboard should preserve the result");
+assert.match(elements.message.textContent, /clipboard is empty/i, "Empty clipboard should explain the error");
+
+const readText = context.navigator.clipboard.readText;
+context.navigator.clipboard.readText = undefined;
+await elements.paste.dispatch("click");
+assert.equal(elements.source.value, preservedSource, "Missing Clipboard API should preserve the source");
+assert.equal(elements.result.value, preservedResult, "Missing Clipboard API should preserve the result");
+assert.match(elements.message.textContent, /unavailable/, "Missing Clipboard API should give manual-paste guidance");
+context.navigator.clipboard.readText = readText;
+
+let releaseClipboardRead;
+context.navigator.clipboard.readText = () => {
+  clipboardReadCount += 1;
+  return new Promise((resolve) => {
+    releaseClipboardRead = resolve;
+  });
+};
+const readsBeforePendingTest = clipboardReadCount;
+const pendingPaste = elements.paste.dispatch("click");
+await Promise.resolve();
+await elements.paste.dispatch("click");
+assert.equal(clipboardReadCount, readsBeforePendingTest + 1, "Pending paste should ignore repeated activation");
+releaseClipboardRead("pending text");
+await pendingPaste;
+assert.equal(elements.result.value, encodeText("pending text"), "The first pending paste should complete normally");
+
+const stalePaste = elements.paste.dispatch("click");
+await Promise.resolve();
+await elements.clear.dispatch("click");
+releaseClipboardRead("stale clipboard text");
+await stalePaste;
+assert.equal(elements.source.value, "", "Clear should invalidate an in-flight clipboard read");
+assert.equal(elements.result.value, "", "A stale clipboard read should not restore a cleared result");
+assert.equal(elements.message.textContent, "", "A stale clipboard read should not overwrite newer feedback");
+context.navigator.clipboard.readText = readText;
+
+const originalClassifier = context.Base64Tool.classifyForAutoConvert;
+let classificationCount = 0;
+context.Base64Tool.classifyForAutoConvert = (text) => {
+  classificationCount += 1;
+  return originalClassifier(text);
+};
+clipboardText = "x".repeat(1024 * 1024);
+const resultBeforeLargePaste = elements.result.value;
+const readsBeforeLargePaste = clipboardReadCount;
+await elements.paste.dispatch("click");
+assert.equal(elements.source.value, clipboardText, "Large paste should still replace the source");
+assert.equal(elements.result.value, resultBeforeLargePaste, "Large paste should pause before conversion");
+assert.equal(elements.message.dataset.kind, "warning", "Large paste should show the parent warning");
+assert.match(elements.paste.textContent, /Convert anyway/, "Large paste should require explicit confirmation");
+assert.equal(classificationCount, 0, "Large paste should pause before classification work");
+await elements.paste.dispatch("click");
+assert.equal(clipboardReadCount, readsBeforeLargePaste + 1, "Large-paste confirmation should not read the clipboard again");
+assert.equal(classificationCount, 1, "Large paste should classify only after confirmation");
+assert.equal(elements.result.value, encodeText(clipboardText), "Large paste should convert after confirmation");
+assert.equal(elements.message.textContent, "Encoded pasted text", "Confirmed large paste should retain paste feedback");
+context.Base64Tool.classifyForAutoConvert = originalClassifier;
+
+elements.source.value = "typed without converting";
+await elements.source.dispatch("input");
+assert.equal(
+  elements.result.value,
+  encodeText(clipboardText),
+  "Typing or an operating-system paste event should not auto-convert"
+);
+
+elements.source.value = "SGVsbG8=";
+await elements.source.dispatch("input");
+await elements.decode.dispatch("click");
 await elements.copy.dispatch("click");
 assert.equal(copiedText, "Hello", "Copy should write the current result");
 assert.match(elements["copy-status"].textContent, /Copied/, "Copy should announce success");
@@ -163,6 +279,8 @@ const requiredMarkup = [
   [/@media \(prefers-reduced-motion: reduce\)/, "reduced-motion support"],
   [/:focus-visible/, "visible keyboard focus"],
   [/1024 \* 1024/, "1 MiB warning threshold"],
+  [/id="paste"[^>]*>Paste from clipboard</, "labeled Paste control"],
+  [/navigator\.clipboard\.readText/, "Clipboard read API"],
   [/navigator\.clipboard/, "Clipboard API"],
   [/document\.execCommand\("copy"\)/, "local-file clipboard fallback"]
 ];
@@ -185,5 +303,6 @@ assert.doesNotMatch(
 assert.doesNotMatch(html, /\beval\s*\(/, "eval must not be used");
 
 console.log(`PASS ${coreCases.length} core conversion cases`);
-console.log("PASS interface encode, decode, copy, blocked-copy, clear, and large-input states");
+console.log("PASS interface paste, replace, classify, pending, denied, empty, unavailable, and large-input states");
+console.log("PASS parent interface encode, decode, copy, blocked-copy, clear, manual override, and large-input states");
 console.log("PASS accessibility, responsive, reduced-motion, privacy, and self-contained checks");
