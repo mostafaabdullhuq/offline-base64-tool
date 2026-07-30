@@ -227,16 +227,21 @@
       color: var(--accent-hover);
     }
 
-    .result-actions {
+    .field-actions {
       display: flex;
       flex-wrap: wrap;
       gap: 0.55rem;
       margin-top: 0.75rem;
     }
 
-    .result-actions .button {
+    .field-actions .button {
       min-height: 2.5rem;
       padding-block: 0.55rem;
+    }
+
+    .button:disabled {
+      cursor: wait;
+      opacity: 0.65;
     }
 
     .message {
@@ -368,6 +373,9 @@
           <span class="counter" id="source-count">0 characters</span>
         </div>
         <textarea id="source" rows="12" spellcheck="false" autocapitalize="off" autocomplete="off" placeholder="Type or paste text to encode, or Base64 to decode."></textarea>
+        <div class="field-actions">
+          <button class="button" id="paste" type="button">Paste from clipboard</button>
+        </div>
         <p class="message" id="message" role="alert" aria-live="assertive"></p>
       </div>
 
@@ -383,7 +391,7 @@
           <span class="field-hint" id="result-type">Waiting for input</span>
         </div>
         <textarea id="result" rows="12" readonly aria-describedby="result-type" placeholder="Your converted text will appear here."></textarea>
-        <div class="result-actions">
+        <div class="field-actions">
           <button class="button" id="copy" type="button">Copy result</button>
         </div>
         <p class="message" id="copy-status" role="status" aria-live="polite"></p>
@@ -457,9 +465,19 @@
         }
       }
 
+      function classifyForAutoConvert(text) {
+        try {
+          decodeText(text);
+          return "decode";
+        } catch (error) {
+          return "encode";
+        }
+      }
+
       root.Base64Tool = {
         encodeText: encodeText,
-        decodeText: decodeText
+        decodeText: decodeText,
+        classifyForAutoConvert: classifyForAutoConvert
       };
     }(typeof window !== "undefined" ? window : globalThis));
   </script>
@@ -477,7 +495,11 @@
       var sourceCount = document.getElementById("source-count");
       var encodeButton = document.getElementById("encode");
       var decodeButton = document.getElementById("decode");
+      var pasteButton = document.getElementById("paste");
       var pendingLargeAction = null;
+      var pendingLargeSuccessMessage = null;
+      var pasteInFlight = false;
+      var pasteRequestId = 0;
 
       function setMessage(text, kind) {
         message.textContent = text;
@@ -491,15 +513,22 @@
 
       function resetPendingAction() {
         pendingLargeAction = null;
+        pendingLargeSuccessMessage = null;
         encodeButton.textContent = "Encode →";
         decodeButton.textContent = "Decode →";
+        pasteButton.textContent = pasteInFlight ? "Reading clipboard…" : "Paste from clipboard";
+      }
+
+      function updateSourceCount() {
+        var count = Array.from(source.value).length;
+        sourceCount.textContent = count + (count === 1 ? " character" : " characters");
       }
 
       function inputByteSize() {
         return new TextEncoder().encode(source.value).byteLength;
       }
 
-      function shouldPauseForLargeInput(action) {
+      function shouldPauseForLargeInput(action, successMessage) {
         if (inputByteSize() < LARGE_INPUT_BYTES) {
           return false;
         }
@@ -507,14 +536,17 @@
           return false;
         }
 
+        resetPendingAction();
         pendingLargeAction = action;
+        pendingLargeSuccessMessage = successMessage || null;
         encodeButton.textContent = action === "encode" ? "Convert anyway →" : "Encode →";
         decodeButton.textContent = action === "decode" ? "Convert anyway →" : "Decode →";
+        pasteButton.textContent = action === "auto" ? "Convert anyway →" : "Paste from clipboard";
         setMessage("This input is over 1 MiB and may briefly slow the page. Select “Convert anyway” to continue.", "warning");
         return true;
       }
 
-      function convert(action) {
+      function convert(action, successMessage) {
         setCopyStatus("", "");
 
         if (!source.value) {
@@ -526,16 +558,29 @@
           return;
         }
 
-        if (shouldPauseForLargeInput(action)) {
+        if (shouldPauseForLargeInput(action, successMessage)) {
           return;
         }
 
+        var resolvedAction = action === "auto"
+          ? window.Base64Tool.classifyForAutoConvert(source.value)
+          : action;
+        var completionMessage = successMessage || (
+          pendingLargeAction === action && pendingLargeSuccessMessage
+            ? pendingLargeSuccessMessage
+            : (
+              action === "auto"
+                ? (resolvedAction === "decode" ? "Decoded pasted Base64" : "Encoded pasted text")
+                : (resolvedAction === "encode" ? "Encoded locally." : "Decoded locally.")
+            )
+        );
+
         try {
-          result.value = action === "encode"
+          result.value = resolvedAction === "encode"
             ? window.Base64Tool.encodeText(source.value)
             : window.Base64Tool.decodeText(source.value);
-          resultType.textContent = action === "encode" ? "Standard Base64" : "UTF-8 text";
-          setMessage(action === "encode" ? "Encoded locally." : "Decoded locally.", "success");
+          resultType.textContent = resolvedAction === "encode" ? "Standard Base64" : "UTF-8 text";
+          setMessage(completionMessage, "success");
           resetPendingAction();
           result.focus();
         } catch (error) {
@@ -544,6 +589,66 @@
           setMessage(error instanceof Error ? error.message : "Conversion failed.", "error");
           resetPendingAction();
           source.focus();
+        }
+      }
+
+      async function pasteFromClipboard() {
+        if (pasteInFlight) {
+          return;
+        }
+
+        if (pendingLargeAction === "auto") {
+          convert("auto");
+          return;
+        }
+
+        if (!navigator.clipboard || typeof navigator.clipboard.readText !== "function") {
+          setMessage("Clipboard access is unavailable. Paste manually into the input field.", "error");
+          source.focus();
+          return;
+        }
+
+        pasteInFlight = true;
+        var requestId = ++pasteRequestId;
+        pasteButton.disabled = true;
+        pasteButton.textContent = "Reading clipboard…";
+
+        try {
+          var clipboardText = await navigator.clipboard.readText();
+          if (requestId !== pasteRequestId) {
+            return;
+          }
+          if (!clipboardText || clipboardText.trim() === "") {
+            setMessage("The clipboard is empty. Copy text, then try again or paste manually.", "error");
+            source.focus();
+            return;
+          }
+
+          source.value = clipboardText;
+          updateSourceCount();
+          setMessage("", "");
+          setCopyStatus("", "");
+          resetPendingAction();
+
+          convert("auto");
+        } catch (error) {
+          if (requestId !== pasteRequestId) {
+            return;
+          }
+          setMessage("Clipboard access was blocked. Paste manually into the input field.", "error");
+          source.focus();
+        } finally {
+          pasteInFlight = false;
+          pasteButton.disabled = false;
+          pasteButton.textContent = pendingLargeAction === "auto"
+            ? "Convert anyway →"
+            : "Paste from clipboard";
+        }
+      }
+
+      function invalidatePendingPasteRead() {
+        if (pasteInFlight) {
+          pasteRequestId += 1;
         }
       }
 
@@ -586,6 +691,7 @@
       }
 
       function clearAll() {
+        invalidatePendingPasteRead();
         source.value = "";
         result.value = "";
         resultType.textContent = "Waiting for input";
@@ -597,14 +703,21 @@
       }
 
       source.addEventListener("input", function () {
-        var count = Array.from(source.value).length;
-        sourceCount.textContent = count + (count === 1 ? " character" : " characters");
+        invalidatePendingPasteRead();
+        updateSourceCount();
         setMessage("", "");
         setCopyStatus("", "");
         resetPendingAction();
       });
-      encodeButton.addEventListener("click", function () { convert("encode"); });
-      decodeButton.addEventListener("click", function () { convert("decode"); });
+      encodeButton.addEventListener("click", function () {
+        invalidatePendingPasteRead();
+        convert("encode");
+      });
+      decodeButton.addEventListener("click", function () {
+        invalidatePendingPasteRead();
+        convert("decode");
+      });
+      pasteButton.addEventListener("click", pasteFromClipboard);
       document.getElementById("copy").addEventListener("click", copyResult);
       document.getElementById("clear").addEventListener("click", clearAll);
     }());

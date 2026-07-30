@@ -10,6 +10,7 @@ so the tool works offline and does not upload, store, or track your text.
 - Decode canonical, padded Base64 as UTF-8
 - Ignore ASCII whitespace when decoding
 - Reject URL-safe, malformed, non-canonical, and non-UTF-8 input
+- Paste clipboard text with automatic encode-or-decode classification
 - Copy results with clear success or failure feedback
 - Warn before converting inputs of 1 MiB or larger
 - Responsive, keyboard-accessible interface with reduced-motion support
@@ -19,7 +20,9 @@ so the tool works offline and does not upload, store, or track your text.
 
 1. Download [`index.html`](index.html).
 2. Open it directly in a modern browser.
-3. Enter text or Base64, then select **Encode** or **Decode**.
+3. Enter text or Base64, then select **Encode** or **Decode**. You can also
+   select **Paste from clipboard** to replace the input and convert it
+   automatically.
 
 No installation, local server, or internet connection is required.
 
@@ -50,7 +53,9 @@ This project handles text only; it does not encode or decode files.
 Conversion runs entirely in page memory using browser APIs. The page contains
 no network requests, external resources, cookies, analytics, service worker, or
 durable browser storage. Copying a result writes it to the operating system
-clipboard only when requested.
+clipboard only when requested. The page reads plain clipboard text only when
+you explicitly select **Paste from clipboard**. Clipboard access may be blocked
+for local files; manual operating-system paste remains available.
 
 ## Verification
 
@@ -61,9 +66,10 @@ packages:
 node verify.mjs
 ```
 
-It checks known vectors, Unicode round trips, strict validation, interface
-states, large-input confirmation, accessibility markup, responsive and
-reduced-motion rules, and offline/privacy guards.
+It checks known vectors, Unicode round trips, strict validation, paste
+classification and replacement, denied and empty clipboard states, large-input
+confirmation, accessibility markup, responsive and reduced-motion rules, and
+offline/privacy guards.
 
 The v1 artifact also passed a real-browser offline matrix in Google Chrome
 150.0.7871.187. Safari, Firefox, Edge, latest-two-major browser coverage, and
@@ -76,5 +82,5 @@ spoken screen-reader announcements were not fully verified for v1.
 
 ## Scope
 
-Version 1 is deliberately small: a single HTML file, text input only, standard
+The tool is deliberately small: a single HTML file, text input only, standard
 padded Base64 only, and button-triggered conversion.
